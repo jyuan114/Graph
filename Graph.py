@@ -1,6 +1,71 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping, Iterable, Hashable, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class QuadraticSegment:
+    start: float
+    end: float
+    a: float
+    b: float
+    c: float
+
+    def value_at(self, t: float) -> float:
+        """Evaluate the quadratic segment at ``t``."""
+        return self.a * t**2 + self.b * t + self.c
+
+
+@dataclass(frozen=True)
+class EdgeSquaredDistanceProfile:
+    u: Hashable
+    v: Hashable
+    segments: tuple[QuadraticSegment, ...]
+
+    def value_at(self, t: float) -> float:
+        """Evaluate the edge profile at position ``t`` measured from ``u``."""
+        if not 0.0 <= t <= 1.0:
+            raise ValueError("Edge position must lie in [0, 1].")
+
+        for segment in self.segments:
+            if segment.start <= t <= segment.end:
+                return segment.value_at(t)
+
+        # Floating-point breakpoints can leave ``t`` microscopically outside
+        # a segment bound. Fall back to the nearest endpoint segment.
+        if np.isclose(t, 0.0):
+            return self.segments[0].value_at(0.0)
+        if np.isclose(t, 1.0):
+            return self.segments[-1].value_at(1.0)
+
+        raise ValueError("No segment covers the requested edge position.")
+
+
+@dataclass(frozen=True)
+class EdgeSquaredDistanceMinimum:
+    u: Hashable
+    v: Hashable
+    t: float
+    value: float
+
+
+@dataclass(frozen=True)
+class GraphPoint:
+    kind: str
+    vertex: Hashable | None = None
+    u: Hashable | None = None
+    v: Hashable | None = None
+    t: float | None = None
+
+
+@dataclass(frozen=True)
+class GraphSquaredDistanceMinimum:
+    points: tuple[GraphPoint, ...]
+    value: float
 
 
 class Graph:
@@ -47,6 +112,7 @@ class Graph:
             ``range(n)`` when omitted.
         """
         self._adj: dict[Hashable, dict[Hashable, float]] = {}
+        self._shortest_path_distance_matrix_cache: np.ndarray | None = None
 
         provided = [
             data is not None,
@@ -188,6 +254,7 @@ class Graph:
     def add_vertex(self, vertex: Hashable) -> None:
         """Add a vertex if it does not already exist."""
         self._adj.setdefault(vertex, {})
+        self._invalidate_caches()
 
     def add_vertices(self, vertices: Iterable[Hashable]) -> None:
         """Add each vertex in ``vertices`` if it does not already exist."""
@@ -200,6 +267,7 @@ class Graph:
         self._adj.setdefault(v, {})
         self._adj[u][v] = weight
         self._adj[v][u] = weight
+        self._invalidate_caches()
 
     def vertices(self) -> set[Hashable]:
         """Return the set of vertices in the graph."""
@@ -237,6 +305,7 @@ class Graph:
             self._adj[neighbor].pop(vertex, None)
 
         del self._adj[vertex]
+        self._invalidate_caches()
 
     def delete_edge(self, u: Hashable, v: Hashable) -> None:
         """Delete the undirected edge between ``u`` and ``v`` if it exists."""
@@ -245,6 +314,221 @@ class Graph:
 
         if v in self._adj:
             self._adj[v].pop(u, None)
+
+        self._invalidate_caches()
+
+    def _invalidate_caches(self) -> None:
+        self._shortest_path_distance_matrix_cache = None
+
+    def _matrix_vertex_order(self) -> list[Hashable]:
+        vertices = list(self._adj)
+
+        if all(isinstance(vertex, int) for vertex in vertices):
+            expected = list(range(len(vertices)))
+            if set(vertices) == set(expected):
+                return expected
+
+        return vertices
+
+    @staticmethod
+    def _vertex_sort_key(vertex: Hashable) -> tuple[str, str]:
+        return (type(vertex).__name__, repr(vertex))
+
+    def _canonical_edge_endpoints(self, u: Hashable, v: Hashable) -> tuple[Hashable, Hashable]:
+        if self._vertex_sort_key(v) < self._vertex_sort_key(u):
+            return v, u
+        return u, v
+
+    def adjacency_matrix(self) -> np.ndarray:
+        """Return the adjacency matrix as a NumPy array."""
+        vertices = self._matrix_vertex_order()
+        index = {vertex: i for i, vertex in enumerate(vertices)}
+        matrix = np.zeros((len(vertices), len(vertices)), dtype=float)
+
+        for u, neighbors in self._adj.items():
+            for v, weight in neighbors.items():
+                matrix[index[u], index[v]] = weight
+
+        return matrix
+
+    def laplacian_matrix(self) -> np.ndarray:
+        """Return the graph Laplacian as a NumPy array."""
+        adjacency = self.adjacency_matrix()
+        degrees = adjacency.sum(axis=1)
+        return np.diag(degrees) - adjacency
+
+    def shortest_path_distance_matrix(self) -> np.ndarray:
+        """Return the unit-edge shortest-path distance matrix as a NumPy array."""
+        if self._shortest_path_distance_matrix_cache is not None:
+            return self._shortest_path_distance_matrix_cache.copy()
+
+        vertices = self._matrix_vertex_order()
+        index = {vertex: i for i, vertex in enumerate(vertices)}
+        size = len(vertices)
+        matrix = np.full((size, size), np.inf, dtype=float)
+
+        for source in vertices:
+            source_index = index[source]
+            matrix[source_index, source_index] = 0.0
+            queue: deque[Hashable] = deque([source])
+
+            while queue:
+                vertex = queue.popleft()
+                vertex_index = index[vertex]
+                next_distance = matrix[source_index, vertex_index] + 1.0
+
+                for neighbor in self._adj[vertex]:
+                    neighbor_index = index[neighbor]
+                    if matrix[source_index, neighbor_index] != np.inf:
+                        continue
+
+                    matrix[source_index, neighbor_index] = next_distance
+                    queue.append(neighbor)
+
+        self._shortest_path_distance_matrix_cache = matrix
+        return matrix.copy()
+
+    def sum_squared_distances_at_vertex(self, vertex: Hashable) -> float:
+        """Return the sum of squared unit-edge distances from ``vertex`` to all vertices."""
+        vertices = self._matrix_vertex_order()
+        if vertex not in self._adj:
+            raise KeyError(vertex)
+
+        row_index = vertices.index(vertex)
+        distances = self.shortest_path_distance_matrix()[row_index]
+        return float(np.sum(distances**2))
+
+    def sum_squared_distance_profile_on_edge(self, u: Hashable, v: Hashable) -> EdgeSquaredDistanceProfile:
+        """Return the piecewise quadratic squared-distance profile along edge ``(u, v)``."""
+        if u not in self._adj:
+            raise KeyError(u)
+        if v not in self._adj:
+            raise KeyError(v)
+        if v not in self._adj[u]:
+            raise ValueError("Vertices must be adjacent.")
+
+        vertices = self._matrix_vertex_order()
+        index = {vertex: i for i, vertex in enumerate(vertices)}
+        distances = self.shortest_path_distance_matrix()
+        u_distances = distances[index[u]]
+        v_distances = distances[index[v]]
+
+        if np.isinf(u_distances).any() or np.isinf(v_distances).any():
+            return EdgeSquaredDistanceProfile(
+                u=u,
+                v=v,
+                segments=(QuadraticSegment(0.0, 1.0, 0.0, 0.0, float(np.inf)),),
+            )
+
+        breakpoints = {0.0, 1.0}
+        for du, dv in zip(u_distances, v_distances):
+            switch = (1.0 + dv - du) / 2.0
+            if 0.0 < switch < 1.0:
+                breakpoints.add(float(switch))
+
+        ordered = sorted(breakpoints)
+        segments: list[QuadraticSegment] = []
+
+        for start, end in zip(ordered, ordered[1:]):
+            midpoint = (start + end) / 2.0
+            a = 0.0
+            b = 0.0
+            c = 0.0
+
+            for du, dv in zip(u_distances, v_distances):
+                via_u = midpoint + du <= (1.0 - midpoint) + dv
+                if via_u:
+                    a += 1.0
+                    b += 2.0 * du
+                    c += du**2
+                else:
+                    offset = 1.0 + dv
+                    a += 1.0
+                    b -= 2.0 * offset
+                    c += offset**2
+
+            segments.append(QuadraticSegment(start=start, end=end, a=a, b=b, c=c))
+
+        return EdgeSquaredDistanceProfile(u=u, v=v, segments=tuple(segments))
+
+    def min_sum_squared_distance_on_edge(self, u: Hashable, v: Hashable) -> EdgeSquaredDistanceMinimum:
+        """Return the minimizing position and value of the squared-distance profile on edge ``(u, v)``."""
+        profile = self.sum_squared_distance_profile_on_edge(u, v)
+        best_t = 0.0
+        best_value = float(np.inf)
+
+        for segment in profile.segments:
+            candidates = [segment.start, segment.end]
+            if segment.a != 0:
+                critical_t = -segment.b / (2.0 * segment.a)
+                if segment.start <= critical_t <= segment.end:
+                    candidates.append(float(critical_t))
+
+            for candidate_t in candidates:
+                candidate_value = segment.value_at(candidate_t)
+                if candidate_value < best_value:
+                    best_t = candidate_t
+                    best_value = candidate_value
+
+        return EdgeSquaredDistanceMinimum(u=u, v=v, t=best_t, value=best_value)
+
+    def min_sum_squared_distance(self) -> GraphSquaredDistanceMinimum:
+        """Return all graph positions achieving the minimum squared-distance sum."""
+        vertices = self._matrix_vertex_order()
+        if not vertices:
+            raise ValueError("Graph must be non-empty.")
+
+        distances = self.shortest_path_distance_matrix()
+        if np.isinf(distances).any():
+            raise ValueError("Graph must be connected.")
+
+        tolerance = 1e-12
+        best_value = float(np.inf)
+        best_points: list[GraphPoint] = []
+
+        def register(point: GraphPoint, value: float) -> None:
+            nonlocal best_value, best_points
+
+            if value + tolerance < best_value:
+                best_value = value
+                best_points = [point]
+                return
+
+            if np.isclose(value, best_value, atol=tolerance, rtol=0.0) and point not in best_points:
+                best_points.append(point)
+
+        for vertex in vertices:
+            register(
+                GraphPoint(kind="vertex", vertex=vertex),
+                self.sum_squared_distances_at_vertex(vertex),
+            )
+
+        for edge in self.edges():
+            u, v = self._canonical_edge_endpoints(*edge)
+            edge_minimum = self.min_sum_squared_distance_on_edge(u, v)
+
+            if np.isclose(edge_minimum.t, 0.0, atol=tolerance, rtol=0.0):
+                point = GraphPoint(kind="vertex", vertex=u)
+            elif np.isclose(edge_minimum.t, 1.0, atol=tolerance, rtol=0.0):
+                point = GraphPoint(kind="vertex", vertex=v)
+            else:
+                point = GraphPoint(kind="edge", u=u, v=v, t=edge_minimum.t)
+
+            register(point, edge_minimum.value)
+
+        best_points.sort(
+            key=lambda point: (
+                point.kind,
+                self._vertex_sort_key(point.vertex) if point.vertex is not None else ("", ""),
+                self._vertex_sort_key(point.u) if point.u is not None else ("", ""),
+                self._vertex_sort_key(point.v) if point.v is not None else ("", ""),
+                point.t if point.t is not None else -1.0,
+            )
+        )
+        return GraphSquaredDistanceMinimum(points=tuple(best_points), value=best_value)
+
+    AM = adjacency_matrix
+    LM = laplacian_matrix
 
     @classmethod
     def from_adjacency_matrix(

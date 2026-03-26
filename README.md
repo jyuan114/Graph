@@ -3,6 +3,12 @@
 `Graph` 是一個以無向圖為核心的 Python 類別，現在重點放在乾淨的圖結構表示與常見輸入格式的轉換。
 目前功能還在擴充中，但已經可以用來建立、修改、查詢圖，並和 NetworkX 互轉。
 
+## Notes
+
+- 這個 `Graph` 目前以無向加權圖為主。
+- 未加權輸入會自動視為權重 `1.0`。
+- 建構子一次只能使用一種輸入格式；不能同時傳 `data`、`edge_list`、`adjacency_matrix` 或 `laplacian_matrix`。
+
 ## Overview
 
 ```python
@@ -172,6 +178,47 @@ g.edges(weight=True)
 # {("A", "B", 2.0), ("B", "C", 1.5)}
 ```
 
+### `adjacency_matrix()`
+
+Return the graph adjacency matrix as a `numpy.ndarray`.
+This is an analytical view of the graph rather than the primary storage format.
+
+```python
+g = Graph({
+    "A": {"B": 2.0},
+    "B": {"C": 1.5},
+})
+
+g.adjacency_matrix()
+# array([
+#     [0. , 2. , 0. ],
+#     [2. , 0. , 1.5],
+#     [0. , 1.5, 0. ],
+# ])
+```
+
+Vertex order follows these rules:
+
+- if all vertex labels are integers and exactly match `0, 1, ..., n-1`, that numeric order is used
+- otherwise the matrix follows the graph's internal dictionary insertion order
+
+### `laplacian_matrix()`
+
+Return the graph Laplacian matrix as a `numpy.ndarray`.
+
+```python
+g.laplacian_matrix()
+# array([
+#     [ 2. , -2. ,  0. ],
+#     [-2. ,  3.5, -1.5],
+#     [ 0. , -1.5,  1.5],
+# ])
+```
+
+### `AM()` and `LM()`
+
+Short aliases for `adjacency_matrix()` and `laplacian_matrix()`.
+
 ## NetworkX interoperability
 
 ### `to_networkx()`
@@ -182,8 +229,130 @@ g.edges(weight=True)
 nx_g = g.to_networkx()
 ```
 
-## Notes
 
-- 這個 `Graph` 目前以無向加權圖為主。
-- 未加權輸入會自動視為權重 `1.0`。
-- 建構子一次只能使用一種輸入格式；不能同時傳 `data`、`edge_list`、`adjacency_matrix` 或 `laplacian_matrix`。
+## Metric-space utilities
+
+The graph also provides a small set of metric-space style utilities.
+These methods treat every edge as having length `1` and ignore the stored edge `weight`.
+Distances are therefore computed by unweighted shortest-path length.
+
+This feature group is useful when you want to study positions on the graph itself,
+including positions that may lie inside an edge rather than exactly at a vertex.
+
+### `shortest_path_distance_matrix()`
+
+Return the all-pairs shortest-path distance matrix as a `numpy.ndarray`.
+Each edge contributes distance `1`, so this matrix is based on graph structure only.
+Disconnected pairs are reported as `np.inf`.
+
+```python
+g = Graph({
+    "A": {"B": 10.0},
+    "B": {"C": 20.0},
+})
+
+g.shortest_path_distance_matrix()
+# array([
+#     [0., 1., 2.],
+#     [1., 0., 1.],
+#     [2., 1., 0.],
+# ])
+```
+
+### `sum_squared_distances_at_vertex(vertex)`
+
+Return the sum of squared shortest-path distances from `vertex` to every vertex in the graph.
+
+```python
+g = Graph({
+    "A": {"B": 5.0},
+    "B": {"C": 7.0},
+})
+
+g.sum_squared_distances_at_vertex("A")
+# 0^2 + 1^2 + 2^2 = 5.0
+```
+
+If the graph is disconnected and some vertices are unreachable from `vertex`,
+the result is `np.inf`.
+
+### `sum_squared_distance_profile_on_edge(u, v)`
+
+Return a piecewise quadratic profile for the sum of squared distances along the edge `(u, v)`.
+The position parameter `t` is measured from `u` toward `v`, with `t in [0, 1]`.
+
+The return value is an `EdgeSquaredDistanceProfile` containing one or more
+`QuadraticSegment`s. On each segment, the total squared-distance function has the form:
+
+```python
+S(t) = a * t**2 + b * t + c
+```
+
+This is useful because the nearest route to a target vertex can switch between
+the `u` side and the `v` side as you move along the edge, so the full function
+may be piecewise quadratic rather than a single quadratic on all of `[0, 1]`.
+
+```python
+profile = g.sum_squared_distance_profile_on_edge("A", "B")
+profile.segments
+profile.value_at(0.25)
+```
+
+### `min_sum_squared_distance_on_edge(u, v)`
+
+Return the minimizing position on the edge `(u, v)` together with the minimum value
+of the squared-distance sum.
+
+The return value is an `EdgeSquaredDistanceMinimum` with these fields:
+
+- `u`, `v`: the queried edge
+- `t`: the minimizing position in `[0, 1]`, measured from `u`
+- `value`: the minimum of the squared-distance sum on that edge
+
+```python
+result = g.min_sum_squared_distance_on_edge("A", "B")
+result.t
+result.value
+```
+
+### `min_sum_squared_distance()`
+
+Return the global minimum of the squared-distance sum on the whole graph.
+This method checks every vertex and every undirected edge, then returns all
+positions attaining the same minimum value.
+
+The return value is a `GraphSquaredDistanceMinimum` with these fields:
+
+- `points`: a tuple of minimizing `GraphPoint`s
+- `value`: the shared minimum value
+
+Each `GraphPoint` is one of:
+
+- `GraphPoint(kind="vertex", vertex=...)` for a minimizing vertex
+- `GraphPoint(kind="edge", u=..., v=..., t=...)` for a minimizing interior edge position
+
+```python
+result = g.min_sum_squared_distance()
+result.points
+result.value
+```
+
+This method is intended for this package's undirected `Graph` class.
+The edge position `t` is always interpreted along an undirected edge between
+`u` and `v`, with `t in [0, 1]`.
+
+The graph must be connected and non-empty.
+If the graph is disconnected or empty, the method raises `ValueError`.
+
+### Maintenance notes
+
+These five methods are designed as one coherent group:
+
+- `shortest_path_distance_matrix()` is the shared structural cache
+- `sum_squared_distances_at_vertex(vertex)` is the vertex-only scalar version
+- `sum_squared_distance_profile_on_edge(u, v)` is the edge-local analytic version
+- `min_sum_squared_distance_on_edge(u, v)` is a minimization wrapper built on the profile
+- `min_sum_squared_distance()` is the whole-graph wrapper over all vertices and edges
+
+If the distance model changes in the future, for example from unit-edge length to
+weight-based length, update this feature group consistently as a set.
