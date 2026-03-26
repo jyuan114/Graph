@@ -1,4 +1,7 @@
+import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -10,6 +13,44 @@ from Graph import (
     GraphSquaredDistanceMinimum,
     QuadraticSegment,
 )
+
+
+class FakeAxes:
+    def __init__(self):
+        self.plot_calls = []
+        self.scatter_calls = []
+        self.text_calls = []
+        self.aspect_calls = []
+        self.axis_calls = []
+
+    def plot(self, x_coordinates, y_coordinates, **kwargs):
+        self.plot_calls.append((list(x_coordinates), list(y_coordinates), kwargs))
+
+    def scatter(self, x_coordinates, y_coordinates, **kwargs):
+        self.scatter_calls.append((list(x_coordinates), list(y_coordinates), kwargs))
+
+    def text(self, x_coordinate, y_coordinate, label, **kwargs):
+        self.text_calls.append((x_coordinate, y_coordinate, label, kwargs))
+
+    def set_aspect(self, value):
+        self.aspect_calls.append(value)
+
+    def axis(self, value):
+        self.axis_calls.append(value)
+
+
+class FakePyplot:
+    def __init__(self):
+        self.axes = FakeAxes()
+        self.subplots_calls = 0
+        self.show_calls = 0
+
+    def subplots(self):
+        self.subplots_calls += 1
+        return object(), self.axes
+
+    def show(self):
+        self.show_calls += 1
 
 
 class TestGraph(unittest.TestCase):
@@ -258,6 +299,121 @@ class TestGraph(unittest.TestCase):
                 ]
             ),
         )
+
+    def test_spectral_layout_returns_empty_dict_for_empty_graph(self):
+        graph = Graph()
+
+        self.assertEqual(graph.spectral_layout(), {})
+
+    def test_laplacian_spectrum_returns_eigenvalues_and_sign_normalized_eigenvectors(self):
+        graph = Graph({"A": {"B": 1.0}, "B": {"C": 1.0}, "C": {"D": 1.0}})
+
+        eigenvalues, eigenvectors = graph.laplacian_spectrum()
+        raw_eigenvalues, raw_eigenvectors = np.linalg.eigh(graph.laplacian_matrix())
+
+        np.testing.assert_allclose(eigenvalues, raw_eigenvalues)
+        for column_index in range(raw_eigenvectors.shape[1]):
+            expected = raw_eigenvectors[:, column_index].copy()
+            if expected[np.argmax(np.abs(expected))] < 0:
+                expected *= -1.0
+            np.testing.assert_allclose(eigenvectors[:, column_index], expected)
+
+    def test_laplacian_spectrum_returns_copies_of_cached_arrays(self):
+        graph = Graph({"A": {"B": 1.0}, "B": {"C": 1.0}})
+
+        eigenvalues, eigenvectors = graph.laplacian_spectrum()
+        eigenvalues[0] = 999.0
+        eigenvectors[0, 0] = 999.0
+
+        cached_eigenvalues, cached_eigenvectors = graph.laplacian_spectrum()
+        self.assertNotEqual(cached_eigenvalues[0], 999.0)
+        self.assertNotEqual(cached_eigenvectors[0, 0], 999.0)
+
+    def test_laplacian_spectrum_recomputes_after_graph_update(self):
+        graph = Graph({"A": {"B": 1.0}})
+
+        first_eigenvalues, first_eigenvectors = graph.laplacian_spectrum()
+        graph.add_edge("B", "C", 1.0)
+        second_eigenvalues, second_eigenvectors = graph.laplacian_spectrum()
+
+        self.assertEqual(first_eigenvalues.shape, (2,))
+        self.assertEqual(second_eigenvalues.shape, (3,))
+        self.assertEqual(first_eigenvectors.shape, (2, 2))
+        self.assertEqual(second_eigenvectors.shape, (3, 3))
+
+    def test_spectral_layout_uses_second_and_third_laplacian_eigenvectors(self):
+        graph = Graph({"A": {"B": 1.0}, "B": {"C": 1.0}, "C": {"D": 1.0}})
+
+        layout = graph.spectral_layout()
+
+        self.assertEqual(set(layout), {"A", "B", "C", "D"})
+        for coordinates in layout.values():
+            self.assertEqual(len(coordinates), 2)
+
+        _, eigenvectors = graph.laplacian_spectrum()
+        expected_x = eigenvectors[:, 1].copy()
+        expected_y = eigenvectors[:, 2].copy()
+
+        vertices = ["A", "B", "C", "D"]
+        for index, vertex in enumerate(vertices):
+            self.assertAlmostEqual(layout[vertex][0], expected_x[index])
+            self.assertAlmostEqual(layout[vertex][1], expected_y[index])
+
+    def test_spectral_layout_fills_missing_third_eigenvector_with_zero(self):
+        graph = Graph({"A": {"B": 1.0}})
+
+        layout = graph.spectral_layout()
+
+        self.assertEqual(set(layout), {"A", "B"})
+        self.assertAlmostEqual(layout["A"][1], 0.0)
+        self.assertAlmostEqual(layout["B"][1], 0.0)
+
+    def test_show_uses_spectral_layout_and_renders_with_matplotlib(self):
+        graph = Graph({"A": {"B": 1.0}, "B": {"C": 1.0}})
+        fake_pyplot = FakePyplot()
+
+        with patch.dict(sys.modules, {"matplotlib": SimpleNamespace(pyplot=fake_pyplot), "matplotlib.pyplot": fake_pyplot}):
+            ax = graph.show()
+
+        self.assertIs(ax, fake_pyplot.axes)
+        self.assertEqual(fake_pyplot.subplots_calls, 1)
+        self.assertEqual(fake_pyplot.show_calls, 1)
+        self.assertEqual(len(fake_pyplot.axes.plot_calls), 2)
+        self.assertEqual(len(fake_pyplot.axes.scatter_calls), 1)
+        self.assertEqual(len(fake_pyplot.axes.text_calls), 3)
+        self.assertEqual(fake_pyplot.axes.aspect_calls, ["equal"])
+        self.assertEqual(fake_pyplot.axes.axis_calls, ["off"])
+
+    def test_show_accepts_explicit_positions(self):
+        graph = Graph({"A": {"B": 1.0}})
+        fake_pyplot = FakePyplot()
+        positions = {"A": (1.0, 2.0), "B": (3.0, 4.0)}
+
+        with patch.dict(sys.modules, {"matplotlib": SimpleNamespace(pyplot=fake_pyplot), "matplotlib.pyplot": fake_pyplot}):
+            graph.show(positions=positions, with_labels=False)
+
+        self.assertEqual(fake_pyplot.axes.plot_calls[0][0], [1.0, 3.0])
+        self.assertEqual(fake_pyplot.axes.plot_calls[0][1], [2.0, 4.0])
+        self.assertEqual(fake_pyplot.axes.scatter_calls[0][0], [1.0, 3.0])
+        self.assertEqual(fake_pyplot.axes.scatter_calls[0][1], [2.0, 4.0])
+        self.assertEqual(fake_pyplot.axes.text_calls, [])
+
+    def test_show_rejects_missing_positions(self):
+        graph = Graph({"A": {"B": 1.0}})
+        fake_pyplot = FakePyplot()
+
+        with patch.dict(sys.modules, {"matplotlib": SimpleNamespace(pyplot=fake_pyplot), "matplotlib.pyplot": fake_pyplot}):
+            with self.assertRaises(ValueError):
+                graph.show(positions={"A": (0.0, 0.0)})
+
+    def test_str_returns_summary_without_calling_show(self):
+        graph = Graph({"A": {"B": 1.0}, "C": []})
+
+        with patch.object(Graph, "show") as mock_show:
+            summary = str(graph)
+
+        mock_show.assert_not_called()
+        self.assertEqual(summary, "Graph(vertices=3, edges=1)")
 
     def test_shortest_path_distance_matrix_returns_unit_edge_distances(self):
         graph = Graph({"A": {"B": 2.0}, "B": {"C": 7.5}})

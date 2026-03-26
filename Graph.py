@@ -113,6 +113,7 @@ class Graph:
         """
         self._adj: dict[Hashable, dict[Hashable, float]] = {}
         self._shortest_path_distance_matrix_cache: np.ndarray | None = None
+        self._laplacian_spectrum_cache: tuple[np.ndarray, np.ndarray] | None = None
 
         provided = [
             data is not None,
@@ -319,6 +320,7 @@ class Graph:
 
     def _invalidate_caches(self) -> None:
         self._shortest_path_distance_matrix_cache = None
+        self._laplacian_spectrum_cache = None
 
     def _matrix_vertex_order(self) -> list[Hashable]:
         vertices = list(self._adj)
@@ -356,6 +358,128 @@ class Graph:
         adjacency = self.adjacency_matrix()
         degrees = adjacency.sum(axis=1)
         return np.diag(degrees) - adjacency
+
+    @staticmethod
+    def _normalize_eigenvector_signs(eigenvectors: np.ndarray) -> np.ndarray:
+        normalized = np.array(eigenvectors, dtype=float, copy=True)
+
+        for column_index in range(normalized.shape[1]):
+            column = normalized[:, column_index]
+            pivot = int(np.argmax(np.abs(column)))
+            if column[pivot] < 0:
+                normalized[:, column_index] *= -1.0
+
+        return normalized
+
+    def laplacian_spectrum(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return cached Laplacian eigenvalues and sign-normalized eigenvectors."""
+        if self._laplacian_spectrum_cache is None:
+            laplacian = self.laplacian_matrix()
+            eigenvalues, eigenvectors = np.linalg.eigh(laplacian)
+            self._laplacian_spectrum_cache = (
+                np.array(eigenvalues, dtype=float, copy=True),
+                self._normalize_eigenvector_signs(eigenvectors),
+            )
+
+        eigenvalues, eigenvectors = self._laplacian_spectrum_cache
+        return eigenvalues.copy(), eigenvectors.copy()
+
+    def spectral_layout(self) -> dict[Hashable, tuple[float, float]]:
+        """Return 2D spectral-embedding coordinates from the Laplacian eigenvectors.
+
+        The x- and y-coordinates are taken from the second and third smallest
+        Laplacian eigenvectors respectively. For graphs with fewer than three
+        vertices, missing coordinates are filled with ``0.0``.
+        """
+        vertices = self._matrix_vertex_order()
+        if not vertices:
+            return {}
+
+        _, eigenvectors = self.laplacian_spectrum()
+
+        def normalized_column(column_index: int) -> np.ndarray:
+            if column_index >= eigenvectors.shape[1]:
+                return np.zeros(len(vertices), dtype=float)
+
+            return np.array(eigenvectors[:, column_index], dtype=float, copy=True)
+
+        x_coordinates = normalized_column(1)
+        y_coordinates = normalized_column(2)
+
+        return {
+            vertex: (float(x_coordinate), float(y_coordinate))
+            for vertex, x_coordinate, y_coordinate in zip(vertices, x_coordinates, y_coordinates)
+        }
+
+    def show(
+        self,
+        *,
+        positions: Mapping[Hashable, Sequence[float]] | None = None,
+        with_labels: bool = True,
+        vertex_size: float = 300.0,
+        vertex_color: str = "white",
+        edge_color: str = "black",
+        linewidth: float = 1.5,
+        font_size: float = 12.0,
+        ax=None,
+    ):
+        """Render the graph with Matplotlib using spectral coordinates by default."""
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError as exc:
+            raise ImportError("Graph.show() requires matplotlib.") from exc
+
+        vertices = self._matrix_vertex_order()
+        layout = self.spectral_layout() if positions is None else dict(positions)
+        missing = [vertex for vertex in vertices if vertex not in layout]
+        if missing:
+            raise ValueError(f"Missing coordinates for vertices: {missing!r}")
+
+        created_axes = ax is None
+        if created_axes:
+            _, ax = plt.subplots()
+
+        for u, v in self.edges():
+            x0, y0 = layout[u]
+            x1, y1 = layout[v]
+            ax.plot([x0, x1], [y0, y1], color=edge_color, linewidth=linewidth, zorder=1)
+
+        if vertices:
+            x_coordinates = [float(layout[vertex][0]) for vertex in vertices]
+            y_coordinates = [float(layout[vertex][1]) for vertex in vertices]
+            ax.scatter(
+                x_coordinates,
+                y_coordinates,
+                s=vertex_size,
+                c=vertex_color,
+                edgecolors=edge_color,
+                zorder=2,
+            )
+
+            if with_labels:
+                for vertex in vertices:
+                    x_coordinate, y_coordinate = layout[vertex]
+                    ax.text(
+                        float(x_coordinate),
+                        float(y_coordinate),
+                        str(vertex),
+                        ha="center",
+                        va="center",
+                        fontsize=font_size,
+                        zorder=3,
+                    )
+
+        ax.set_aspect("equal")
+        ax.axis("off")
+
+        if created_axes:
+            plt.show()
+
+        return ax
+
+    def __str__(self) -> str:
+        """Return a compact textual summary of the graph."""
+        return f"Graph(vertices={len(self.vertices())}, edges={len(self.edges())})"
 
     def shortest_path_distance_matrix(self) -> np.ndarray:
         """Return the unit-edge shortest-path distance matrix as a NumPy array."""

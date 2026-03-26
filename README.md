@@ -215,6 +215,75 @@ g.laplacian_matrix()
 # ])
 ```
 
+### `laplacian_spectrum()`
+
+Return the Laplacian eigenvalues and eigenvectors as a pair
+`(eigenvalues, eigenvectors)`.
+
+This result is cached and invalidated automatically whenever the graph is
+modified. The returned eigenvectors are sign-normalized so repeated calls use a
+stable orientation.
+
+```python
+eigenvalues, eigenvectors = g.laplacian_spectrum()
+```
+
+### `spectral_layout()`
+
+Return a dictionary of 2D coordinates produced by a Laplacian spectral embedding.
+
+This method reads the cached Laplacian spectrum, takes the second and third
+smallest eigenvectors, and uses them as the x- and y-coordinates of each vertex.
+
+```python
+g = Graph({
+    "A": {"B": 1.0},
+    "B": {"C": 1.0},
+    "C": {"D": 1.0},
+})
+
+layout = g.spectral_layout()
+# {
+#     "A": (..., ...),
+#     "B": (..., ...),
+#     "C": (..., ...),
+#     "D": (..., ...),
+# }
+```
+
+This is intended as a layout helper for future visualization and research work.
+For graphs with fewer than three vertices, missing coordinate directions are
+filled with `0.0`.
+
+### `show()`
+
+Render the graph with `matplotlib`.
+
+By default this uses `spectral_layout()` for vertex coordinates, so the drawing
+follows the Laplacian-based embedding used elsewhere in the package.
+
+```python
+g.show()
+```
+
+You may also pass explicit coordinates:
+
+```python
+g.show(
+    positions={
+        "A": (0.0, 0.0),
+        "B": (1.0, 0.0),
+        "C": (0.5, 1.0),
+    }
+)
+```
+
+Printing the graph returns a short textual summary:
+
+```python
+print(g)
+```
+
 ### `AM()` and `LM()`
 
 Short aliases for `adjacency_matrix()` and `laplacian_matrix()`.
