@@ -142,6 +142,22 @@ class TestGraph(unittest.TestCase):
         self.assertEqual(graph._adj["B"]["C"], 1.5)
         self.assertEqual(graph._adj["C"]["B"], 1.5)
 
+    def test_from_laplacian_matrix_accepts_kron_grid_with_roundoff(self):
+        a = np.array(
+            [
+                [4 / 5, -4 / 5, 0.0, 0.0, 0.0],
+                [-4 / 5, 2.0, -6 / 5, 0.0, 0.0],
+                [0.0, -6 / 5, 12 / 5, -6 / 5, 0.0],
+                [0.0, 0.0, -6 / 5, 2.0, -4 / 5],
+                [0.0, 0.0, 0.0, -4 / 5, 4 / 5],
+            ]
+        )
+        laplacian = np.kron(a, np.eye(5)) + np.kron(np.eye(5), a)
+
+        graph = Graph.from_laplacian_matrix(laplacian)
+
+        self.assertEqual(len(graph.vertices()), 25)
+
     def test_init_rejects_multiple_input_representations(self):
         with self.assertRaises(ValueError):
             Graph({"A": ["B"]}, edge_list=[("A", "B")])

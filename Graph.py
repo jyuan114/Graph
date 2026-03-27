@@ -195,23 +195,24 @@ class Graph:
         vertex_labels: Sequence[Hashable] | None,
     ) -> None:
         normalized, labels = self._normalize_matrix(matrix, vertex_labels=vertex_labels)
+        laplacian = np.asarray(normalized, dtype=float)
 
         for vertex in labels:
             self.add_vertex(vertex)
 
-        for i, row in enumerate(normalized):
-            degree = 0.0
-            for j, value in enumerate(row):
-                if i == j:
-                    continue
-                if value != normalized[j][i]:
-                    raise ValueError("Laplacian matrix must be symmetric for an undirected graph.")
-                if value > 0:
-                    raise ValueError("Laplacian off-diagonal entries must be non-positive.")
-                degree += -value
+        if not np.array_equal(laplacian, laplacian.T):
+            raise ValueError("Laplacian matrix must be symmetric for an undirected graph.")
 
-            if row[i] != degree:
-                raise ValueError("Each Laplacian diagonal entry must equal the weighted degree.")
+        off_diagonal = laplacian.copy()
+        np.fill_diagonal(off_diagonal, 0.0)
+
+        if np.any(off_diagonal > 0):
+            raise ValueError("Laplacian off-diagonal entries must be non-positive.")
+
+        diagonal = np.diag(laplacian)
+        weighted_degree = -off_diagonal.sum(axis=1)
+        if not np.allclose(diagonal, weighted_degree, rtol=1e-9, atol=1e-12):
+            raise ValueError("Each Laplacian diagonal entry must equal the weighted degree.")
 
         for i, row in enumerate(normalized):
             for j in range(i + 1, len(row)):
@@ -270,6 +271,10 @@ class Graph:
         self._adj[v][u] = weight
         self._invalidate_caches()
 
+    def add_edges(self, edges: Iterable[Sequence[Hashable | float]]) -> None:
+        """Add each edge from ``edges`` in ``(u, v)`` or ``(u, v, weight)`` form."""
+        self._load_edge_list(edges)
+        
     def vertices(self) -> set[Hashable]:
         """Return the set of vertices in the graph."""
         return set(self._adj)
@@ -293,9 +298,6 @@ class Graph:
 
         return edges
 
-    def add_edges(self, edges: Iterable[Sequence[Hashable | float]]) -> None:
-        """Add each edge from ``edges`` in ``(u, v)`` or ``(u, v, weight)`` form."""
-        self._load_edge_list(edges)
 
     def delete_vertex(self, vertex: Hashable) -> None:
         """Delete ``vertex`` and every incident edge if it exists."""
@@ -544,13 +546,10 @@ class Graph:
                 segments=(QuadraticSegment(0.0, 1.0, 0.0, 0.0, float(np.inf)),),
             )
 
-        breakpoints = {0.0, 1.0}
-        for du, dv in zip(u_distances, v_distances):
-            switch = (1.0 + dv - du) / 2.0
-            if 0.0 < switch < 1.0:
-                breakpoints.add(float(switch))
+        switches = (1.0 + v_distances - u_distances) / 2.0
+        inner_switches = switches[(0.0 < switches) & (switches < 1.0)]
+        ordered = np.unique(np.concatenate(([0.0], inner_switches, [1.0])))
 
-        ordered = sorted(breakpoints)
         segments: list[QuadraticSegment] = []
 
         for start, end in zip(ordered, ordered[1:]):
@@ -621,11 +620,11 @@ class Graph:
             if np.isclose(value, best_value, atol=tolerance, rtol=0.0) and point not in best_points:
                 best_points.append(point)
 
-        for vertex in vertices:
-            register(
-                GraphPoint(kind="vertex", vertex=vertex),
-                self.sum_squared_distances_at_vertex(vertex),
-            )
+        # vectorize 
+        vertex_values = np.sum(distances**2, axis=1)
+
+        for vertex, value in zip(vertices, vertex_values):
+            register(GraphPoint(kind="vertex", vertex=vertex), float(value))
 
         for edge in self.edges():
             u, v = self._canonical_edge_endpoints(*edge)
